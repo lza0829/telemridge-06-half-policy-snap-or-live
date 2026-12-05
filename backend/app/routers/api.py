@@ -21,6 +21,7 @@ class PolicyIn(BaseModel):
     downsample_n: int | None = None
     replay_window_sec: int | None = None
     frozen: str | None = None
+    half_listen: str | None = None
 
 
 class DeviceIn(BaseModel):
@@ -137,13 +138,18 @@ def set_policy(body: PolicyIn):
             if body.replay_window_sec is not None
             else pol["replay_window_sec"],
             "frozen": body.frozen or pol["frozen"],
+            "half_listen": body.half_listen
+            if body.half_listen is not None
+            else pol["half_listen"],
         }
         if fields["backpressure"] not in ("丢弃", "拒收", "降采样"):
             raise HTTPException(400, "背压模式无效")
+        if fields["half_listen"] not in telem.LISTEN_MODES:
+            raise HTTPException(400, "半缓收口听法无效")
         conn.execute(
             """
             UPDATE policy SET buffer_cap=?, soft_water=?, hard_water=?, backpressure=?,
-              downsample_n=?, replay_window_sec=?, frozen=? WHERE id=1
+              downsample_n=?, replay_window_sec=?, frozen=?, half_listen=? WHERE id=1
             """,
             (
                 fields["buffer_cap"],
@@ -153,6 +159,7 @@ def set_policy(body: PolicyIn):
                 fields["downsample_n"],
                 fields["replay_window_sec"],
                 fields["frozen"],
+                fields["half_listen"],
             ),
         )
         telem.add_event(conn, None, "改策略", str(fields))
@@ -170,6 +177,7 @@ def watermark():
             "buffer_cap": pol["buffer_cap"],
             "soft_water": pol["soft_water"],
             "hard_water": pol["hard_water"],
+            "half_listen": pol["half_listen"],
             "over_soft": depth >= int(pol["soft_water"]),
             "over_hard": depth >= int(pol["hard_water"]),
         }
@@ -278,12 +286,11 @@ def list_half():
 @router.post("/半缓途/开始")
 def half_start(body: HalfIn):
     with db() as conn:
-        cur = conn.execute(
-            "INSERT INTO half_ingest(device_id, payload, status, at) VALUES (?,?, '进行中', ?)",
-            (body.device_id, body.payload, now()),
-        )
-        telem.add_event(conn, body.device_id, "半缓起", body.payload)
-        return {"ok": True, "half_id": cur.lastrowid}
+        dev = conn.execute("SELECT id FROM devices WHERE id=?", (body.device_id,)).fetchone()
+        if not dev:
+            raise HTTPException(404, "无此端")
+        half_id = telem.start_half(conn, body.device_id, body.payload)
+        return {"ok": True, "half_id": half_id}
 
 
 @router.post("/半缓途/收口")
@@ -297,18 +304,21 @@ def half_finish(body: HalfFinishIn):
         if row["status"] != "进行中":
             raise HTTPException(400, "非进行中")
         if body.commit:
-            result = telem.admit_sample(conn, int(row["device_id"]), row["payload"])
-            conn.execute(
-                "UPDATE half_ingest SET status=? WHERE id=?",
-                ("已收口" if result.get("ok") else "收口失败", body.half_id),
-            )
-            return {"ok": True, "admit": result}
+            verdict = telem.close_half(conn, row)
+            return {"ok": True, **verdict}
+        cur_hard = int(telem.get_policy(conn)["hard_water"])
+        mode = telem._listen_mode(conn)
         conn.execute(
-            "UPDATE half_ingest SET status='已回退' WHERE id=?",
-            (body.half_id,),
+            """
+            UPDATE half_ingest
+               SET status='已回退', finish_hard_water=?, listen_mode=?, close_reason=?
+             WHERE id=?
+            """,
+            (cur_hard, mode, f"人工回退（收口时现硬={cur_hard}）", body.half_id),
         )
         telem.add_event(conn, int(row["device_id"]), "半缓回退", f"id={body.half_id}")
-        return {"ok": True, "admit": None}
+        telem.refresh_verify(conn)
+        return {"ok": True, "half_status": "已回退", "admit": None}
 
 
 @router.post("/急抛钮")

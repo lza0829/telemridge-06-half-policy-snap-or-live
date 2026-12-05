@@ -28,7 +28,28 @@ const routes = [
   { path: "/对读脊", component: Verify, meta: { title: "对读脊" } },
 ];
 
-export default createRouter({
+const router = createRouter({
   history: createWebHistory(),
   routes,
 });
+
+// 中文路由在地址栏/刷新/直接重进时可能以百分号编码形式出现
+// （如 /%E7%AD%96%E7%95%A5%E9%A1%B5），history 模式按编码串匹配不到
+// 路由记录。这里把未匹配的编码路径归一化回中文路径再导航一次，
+// 保证「关掉页面再直接进策略页/半缓途」仍能落到对应页面。
+router.beforeEach((to) => {
+  if (to.matched.length > 0) return true;
+  const raw = `${window.location.pathname}${window.location.search}`;
+  let decoded = raw;
+  try {
+    decoded = decodeURIComponent(raw);
+  } catch {
+    return true;
+  }
+  if (decoded !== raw) {
+    return decoded;
+  }
+  return true;
+});
+
+export default router;

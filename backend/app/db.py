@@ -86,3 +86,21 @@ def init_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    _ensure_columns(conn, "policy", [
+        ("half_listen", "TEXT NOT NULL DEFAULT '跟起抄'"),
+    ])
+    _ensure_columns(conn, "half_ingest", [
+        ("start_depth", "INTEGER"),
+        ("start_hard_water", "INTEGER"),
+        ("finish_hard_water", "INTEGER"),
+        ("listen_mode", "TEXT"),
+        ("close_reason", "TEXT"),
+    ])
+
+
+def _ensure_columns(conn: sqlite3.Connection, table: str, columns: list[tuple[str, str]]) -> None:
+    """SQLite 无 ADD COLUMN IF NOT EXISTS，按 PRAGMA table_info 幂等补列。"""
+    existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for name, ddl in columns:
+        if name not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {ddl}")
